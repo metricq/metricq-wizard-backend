@@ -14,8 +14,8 @@ on:
 
 jobs:
   docker:
-    # Keep the plain job name, so that it does not change with the matrix value
-    name: docker
+    # Keep the plain job name for the regular build, matrix values would be appended otherwise
+    name: docker${{ matrix.target == 'release' && ' (release)' || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
