@@ -8,47 +8,83 @@ on:
       - "v*.*.*"
   pull_request:
   workflow_dispatch:
+  schedule:
+    # Nightly rebuild to pick up security updates of the base image and apt packages
+    - cron: "0 3 * * *"
 
 jobs:
   docker:
+    # Keep the plain job name for the regular build, matrix values would be appended otherwise
+    name: docker${{ matrix.target == 'release' && ' (release)' || '' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Scheduled runs rebuild the default branch (edge) and the latest release
+        target: ${{ fromJSON(github.event_name == 'schedule' && '["branch","release"]' || '["branch"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v3
         with:
           submodules: true
+          fetch-depth: 0
+      - name: Select ref
+        id: sel
+        run: |
+          if [ "${{ matrix.target }}" = "release" ]; then
+            TAG=$(git tag --list 'v*.*.*' --sort=-v:refname | grep -E '^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' | head -n1 || true)
+            if [ -z "$TAG" ]; then
+              echo "No release tag found, nothing to rebuild"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git checkout --quiet "$TAG"
+            git submodule update --init --recursive
+            echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$GITHUB_REF" >> "$GITHUB_OUTPUT"
+          fi
       - name: Prepare
         id: prep
+        if: steps.sel.outputs.skip != 'true'
         run: |
           DOCKER_IMAGE=ghcr.io/metricq/metricq-wizard-backend
+          REF=${{ steps.sel.outputs.ref }}
           VERSION=noop
-          if [[ $GITHUB_REF == refs/tags/* ]]; then
-            VERSION=${GITHUB_REF#refs/tags/}
-          elif [[ $GITHUB_REF == refs/heads/* ]]; then
-            VERSION=$(echo ${GITHUB_REF#refs/heads/} | sed -r 's#/+#-#g')
+          if [[ $REF == refs/tags/* ]]; then
+            VERSION=${REF#refs/tags/}
+          elif [[ $REF == refs/heads/* ]]; then
+            VERSION=$(echo ${REF#refs/heads/} | sed -r 's#/+#-#g')
             if [ "${{ github.event.repository.default_branch }}" = "$VERSION" ]; then
               VERSION=edge
             fi
-          elif [[ $GITHUB_REF == refs/pull/* ]]; then
+          elif [[ $REF == refs/pull/* ]]; then
             VERSION=pr-${{ github.event.number }}
           fi
           TAGS="${DOCKER_IMAGE}:${VERSION}"
           if [[ $VERSION =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
             MINOR=${VERSION%.*}
             MAJOR=${MINOR%.*}
-            TAGS="$TAGS,${DOCKER_IMAGE}:${MINOR},${DOCKER_IMAGE}:${MAJOR},${DOCKER_IMAGE}:latest"
+            TAGS="${DOCKER_IMAGE}:${MINOR},${DOCKER_IMAGE}:${MAJOR},${DOCKER_IMAGE}:latest"
+            if [ "${{ matrix.target }}" != "release" ]; then
+              # A nightly rebuild only moves the rolling tags, released versions stay untouched
+              TAGS="${DOCKER_IMAGE}:${VERSION},${TAGS}"
+            fi
           elif [ "${{ github.event_name }}" = "push" ]; then
             TAGS="$TAGS,${DOCKER_IMAGE}:sha-${GITHUB_SHA::8}"
           fi
-          echo ::set-output name=version::${VERSION}
-          echo ::set-output name=tags::${TAGS}
-          echo ::set-output name=created::$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Set up QEMU
+        if: steps.sel.outputs.skip != 'true'
         uses: docker/setup-qemu-action@v2
       - name: Set up Docker Buildx
+        if: steps.sel.outputs.skip != 'true'
         uses: docker/setup-buildx-action@v2
       - name: Login to Github Container registry
-        if: github.event_name != 'pull_request'
+        if: steps.sel.outputs.skip != 'true' && github.event_name != 'pull_request'
         uses: docker/login-action@v2
         with:
           registry: ghcr.io
@@ -56,12 +92,16 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push
         id: docker_build
+        if: steps.sel.outputs.skip != 'true'
         uses: docker/build-push-action@v4
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
+          # Always fetch the current base image, nightly builds ignore any cache
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' }}
           tags: ${{ steps.prep.outputs.tags }}
           labels: |
             org.opencontainers.image.title=${{ github.event.repository.name }}
@@ -70,5 +110,5 @@ jobs:
             org.opencontainers.image.source=${{ github.event.repository.clone_url }}
             org.opencontainers.image.version=${{ steps.prep.outputs.version }}
             org.opencontainers.image.created=${{ steps.prep.outputs.created }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.prep.outputs.revision }}
             org.opencontainers.image.licenses=${{ github.event.repository.license.spdx_id }}
