@@ -14,9 +14,6 @@ RUN apt-get update \
 RUN python -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
 
-# metricq < 6 imports pkg_resources, which was removed in setuptools 82
-RUN pip install --no-cache-dir 'setuptools<81'
-
 COPY . /src
 WORKDIR /src
 
